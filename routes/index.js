@@ -15,7 +15,7 @@ const V = {
     goalAmount: Joi.number().min(100).max(10000000).required(), category: Joi.string().valid('infrastructure','education','technology','health','community','emergency','research','arts_culture').required(),
     deadline: Joi.date().min('now').optional(), videoUrl: Joi.string().uri().optional(), tags: Joi.array().items(Joi.string()).max(10).optional(),
     isUrgent: Joi.boolean().optional(), allowAnonymous: Joi.boolean().optional(), minimumDonation: Joi.number().min(1).optional(),
-    milestones: Joi.array().optional(), faqs: Joi.array().optional(), beneficiary: Joi.string().optional(), location: Joi.string().optional(), ownerName: Joi.string().required(),
+    milestones: Joi.array().optional(), faqs: Joi.array().optional(), budget: Joi.array().optional(), beneficiary: Joi.string().optional(), location: Joi.string().optional(), ownerName: Joi.string().optional(),
   }),
   donation: Joi.object({ campaignId: Joi.string().required(), amount: Joi.number().min(1).max(50000).required(), donorEmail: Joi.string().email().required(), donorName: Joi.string().max(100).required(), isAnonymous: Joi.boolean().optional(), message: Joi.string().max(500).optional() }),
   withdrawal: Joi.object({
@@ -49,7 +49,7 @@ camps.put('/:id', authenticate, campaignController.update);
 camps.delete('/:id', authenticate, campaignController.remove);
 camps.patch('/:id/review', authenticate, requireAdmin, validate(V.review), campaignController.review);
 camps.post('/:id/cover', authenticate, upload.single('cover'), campaignController.uploadCover);
-camps.post('/:id/updates', authenticate, campaignController.postUpdate);
+camps.post('/:id/updates', authenticate, upload.single('image'), campaignController.postUpdate);
 camps.get('/:id/updates', campaignController.getUpdates);
 camps.get('/:id/donors', campaignController.getDonorWall);
 camps.post('/:id/share', campaignController.recordShare);
@@ -87,6 +87,61 @@ wdrs.post('/resolve-account', authenticate, withdrawalController.resolveAccount)
 wdrs.get('/:id', authenticate, withdrawalController.getOne);
 wdrs.patch('/:id/review', authenticate, requireAdmin, validate(V.review), withdrawalController.review);
 router.use('/withdrawals', wdrs);
+
+
+
+// ── Public Stats Route (no auth needed) ──
+router.get('/stats', async (req, res) => {
+  try {
+    const { getDb, COLLECTIONS } = require('../config/firebase');
+    const { sendSuccess } = require('../utils/response');
+    const db = getDb();
+
+    const [allCampaignsSnap, usersSnap, donationsSnap] = await Promise.all([
+      db.collection(COLLECTIONS.CAMPAIGNS).get(),
+      db.collection(COLLECTIONS.USERS).get(),
+      db.collection(COLLECTIONS.DONATIONS).where('status', '==', 'success').get(),
+    ]);
+
+    const allCampaigns = allCampaignsSnap.docs.map(d => d.data());
+    const activeCampaigns = allCampaigns.filter(c => c.status === 'active').length;
+
+    // Sum raisedAmount from campaigns (more reliable than summing donations)
+    const totalRaisedFromCampaigns = allCampaigns.reduce((s, c) => s + (Number(c.raisedAmount) || 0), 0);
+    // Also sum from successful donations as backup
+    const totalRaisedFromDonations = donationsSnap.docs.reduce((s, d) => s + (Number(d.data().grossAmount) || 0), 0);
+    // Use whichever is larger (campaigns is more up to date)
+    const totalRaised = Math.max(totalRaisedFromCampaigns, totalRaisedFromDonations);
+
+    const totalDonorCount = allCampaigns.reduce((s, c) => s + (Number(c.donorCount) || 0), 0);
+
+    return sendSuccess(res, {
+      activeCampaigns,
+      totalCampaigns: allCampaigns.length,
+      totalUsers: usersSnap.size,
+      totalDonations: donationsSnap.size,
+      totalDonors: totalDonorCount,
+      totalRaised: parseFloat(totalRaised.toFixed(2)),
+    });
+  } catch (err) {
+    return res.json({ success: true, data: { activeCampaigns: 0, totalCampaigns: 0, totalUsers: 0, totalDonations: 0, totalDonors: 0, totalRaised: 0 } });
+  }
+});
+
+// ── Public Executives Route (no auth needed) ──
+router.get('/executives', async (req, res) => {
+  try {
+    const { getDb, COLLECTIONS } = require('../config/firebase');
+    const { sendSuccess } = require('../utils/response');
+    const db = getDb();
+    const doc = await db.collection(COLLECTIONS.SETTINGS).doc('platform').get();
+    const executives = doc.exists ? (doc.data()?.executives || []) : [];
+    const sorted = [...executives].sort((a, b) => (a.order || 0) - (b.order || 0));
+    return sendSuccess(res, { executives: sorted });
+  } catch (err) {
+    return res.json({ success: true, data: { executives: [] } });
+  }
+});
 
 // ADMIN
 const admin = require('express').Router();

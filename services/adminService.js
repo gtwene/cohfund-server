@@ -108,7 +108,7 @@ const getSettings = async () => {
 
 const updateSettings = async ({ adminId, settings }) => {
   const db = getDb();
-  const allowed = ['platformFeePercent', 'maintenanceMode', 'allowNewCampaigns', 'allowDonations', 'contactEmail', 'supportPhone', 'activeGateway'];
+  const allowed = ['platformFeePercent', 'maintenanceMode', 'allowNewCampaigns', 'allowDonations', 'contactEmail', 'supportPhone', 'activeGateway', 'executives'];
   const filtered = Object.fromEntries(Object.entries(settings).filter(([k]) => allowed.includes(k)));
   await db.collection(COLLECTIONS.SETTINGS).doc('platform').set({ ...filtered, updatedAt: Timestamp.now(), updatedBy: adminId }, { merge: true });
   await auditService.log({ action: AUDIT_ACTIONS.SETTINGS_UPDATED, userId: adminId, details: filtered });

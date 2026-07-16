@@ -25,7 +25,7 @@ const createCampaign = async ({ userId, userRole, data }) => {
     minimumDonation: parseFloat(data.minimumDonation) || 1, progressPercent: 0, lastDonationAt: null,
     approvedAt: null, approvedBy: null, rejectedAt: null, rejectionReason: null,
     withdrawnAmount: 0, pendingWithdrawalAmount: 0, platformFeeCollected: 0,
-    milestones: data.milestones || [], faqs: data.faqs || [], socialShareCount: 0, viewCount: 0,
+    milestones: data.milestones || [], faqs: data.faqs || [], budget: data.budget || [], socialShareCount: 0, viewCount: 0,
     createdAt: now, updatedAt: now, expiresAt: data.deadline ? Timestamp.fromDate(new Date(data.deadline)) : null,
   };
   await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).set(campaign);
@@ -70,13 +70,25 @@ const updateCampaign = async ({ campaignId, userId, userRole, updates }) => {
   const db = getDb();
   const campaign = await getCampaign(campaignId, false);
   const isAdmin = [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(userRole);
-  if (campaign.ownerId !== userId && !isAdmin) throw Object.assign(new Error('Unauthorized'), { code: 403 });
-  const ownerFields = ['title', 'shortDescription', 'story', 'videoUrl', 'milestones', 'faqs', 'tags'];
+  const isOwner = campaign.ownerId === userId;
+  if (!isOwner && !isAdmin) throw Object.assign(new Error('Unauthorized'), { code: 403 });
+  const ownerFields = ['title', 'shortDescription', 'story', 'videoUrl', 'milestones', 'faqs', 'tags', 'budget'];
   const adminFields = [...ownerFields, 'isUrgent', 'isFeatured', 'status', 'deadline', 'goalAmount'];
   const allowed = isAdmin ? adminFields : ownerFields;
   const filtered = Object.fromEntries(Object.entries(updates).filter(([k]) => allowed.includes(k)));
+
+  // Allow owners to pause/reactivate their own campaigns
+  if (isOwner && !isAdmin && updates.status) {
+    const pauseAllowed = [CAMPAIGN_STATUS.PAUSED, CAMPAIGN_STATUS.ACTIVE];
+    const pauseFrom = [CAMPAIGN_STATUS.ACTIVE, CAMPAIGN_STATUS.PAUSED];
+    if (pauseAllowed.includes(updates.status) && pauseFrom.includes(campaign.status)) {
+      filtered.status = updates.status;
+    }
+  }
+
   if (!Object.keys(filtered).length) throw Object.assign(new Error('No valid fields to update'), { code: 400 });
   if (filtered.title && filtered.title !== campaign.title) filtered.slug = slugify(filtered.title);
+  if (filtered.goalAmount) filtered.goalAmount = parseFloat(filtered.goalAmount);
   filtered.updatedAt = Timestamp.now();
   await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).update(filtered);
   await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_UPDATED, userId, details: { campaignId } });
@@ -103,7 +115,8 @@ const deleteCampaign = async ({ campaignId, userId, userRole }) => {
   const db = getDb();
   const campaign = await getCampaign(campaignId, false);
   const isAdmin = [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(userRole);
-  if (campaign.ownerId !== userId && !isAdmin) throw Object.assign(new Error('Unauthorized'), { code: 403 });
+  const isOwner = campaign.ownerId === userId;
+  if (!isOwner && !isAdmin) throw Object.assign(new Error('Unauthorized'), { code: 403 });
   if (campaign.raisedAmount > 0) throw Object.assign(new Error('Cannot delete a campaign with donations'), { code: 400 });
   await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).update({ status: CAMPAIGN_STATUS.CANCELLED, updatedAt: Timestamp.now() });
   await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_DELETED, userId, details: { campaignId } });
@@ -119,12 +132,22 @@ const uploadCoverImage = async ({ campaignId, userId, file }) => {
   return imageUrl;
 };
 
-const postUpdate = async ({ campaignId, userId, title, content, imageUrl }) => {
+const postUpdate = async ({ campaignId, userId, title, content, imageUrl, videoUrl, file }) => {
   const db = getDb();
   const campaign = await getCampaign(campaignId, false);
   if (campaign.ownerId !== userId) throw Object.assign(new Error('Unauthorized'), { code: 403 });
+
+  let uploadedImageUrl = imageUrl || null;
+  if (file) {
+    try {
+      uploadedImageUrl = await storageService.uploadImage(file, `campaigns/${campaignId}/updates`);
+    } catch (err) {
+      logger.warn('Update image upload failed:', err.message);
+    }
+  }
+
   const updateId = uuidv4();
-  const update = { id: updateId, campaignId, title: title.trim(), content: content.trim(), imageUrl: imageUrl || null, postedAt: Timestamp.now(), createdAt: Timestamp.now() };
+  const update = { id: updateId, campaignId, title: title.trim(), content: content.trim(), imageUrl: uploadedImageUrl, videoUrl: videoUrl?.trim() || null, postedAt: Timestamp.now(), createdAt: Timestamp.now() };
   await db.collection(COLLECTIONS.CAMPAIGN_UPDATES).doc(updateId).set(update);
   await notificationService.notifyDonors({ campaignId, type: NOTIFICATION_TYPES.UPDATE_POSTED, message: `"${campaign.title}" posted a new update: ${title}`, data: { campaignId, updateId } });
   return update;
