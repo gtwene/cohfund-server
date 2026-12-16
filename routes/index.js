@@ -49,6 +49,8 @@ camps.put('/:id', authenticate, campaignController.update);
 camps.delete('/:id', authenticate, campaignController.remove);
 camps.patch('/:id/review', authenticate, requireAdmin, validate(V.review), campaignController.review);
 camps.post('/:id/cover', authenticate, upload.single('cover'), campaignController.uploadCover);
+camps.post('/:id/images', authenticate, upload.array('images', 5), campaignController.uploadImages);
+camps.delete('/:id/images', authenticate, campaignController.removeImage);
 camps.post('/:id/updates', authenticate, upload.single('image'), campaignController.postUpdate);
 camps.get('/:id/updates', campaignController.getUpdates);
 camps.get('/:id/donors', campaignController.getDonorWall);

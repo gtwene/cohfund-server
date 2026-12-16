@@ -1,6 +1,6 @@
 const { v4: uuidv4 } = require('uuid');
 const { prisma, httpError, isUniqueViolation } = require('../config/db');
-const { CAMPAIGN_STATUS, ROLES, AUDIT_ACTIONS, NOTIFICATION_TYPES } = require('../config/constants');
+const { CAMPAIGN_STATUS, ROLES, AUDIT_ACTIONS, NOTIFICATION_TYPES, CAMPAIGN_LIMITS } = require('../config/constants');
 const { slugify } = require('../utils/helpers');
 const logger = require('../utils/logger');
 const storageService = require('./storageService');
@@ -159,13 +159,37 @@ const deleteCampaign = async ({ campaignId, userId, userRole }) => {
   return true;
 };
 
-const uploadCoverImage = async ({ campaignId, userId, file }) => {
+const uploadCoverImage = async ({ campaignId, userId, userRole, file }) => {
   const campaign = await getCampaign(campaignId, false);
-  if (campaign.ownerId !== userId) throw httpError(403, 'Unauthorized');
+  if (campaign.ownerId !== userId && !isAdminRole(userRole)) throw httpError(403, 'Unauthorized');
   const imageUrl = await storageService.uploadImage(file, `campaigns/${campaign.id}/cover`);
   await prisma.campaign.update({ where: { id: campaign.id }, data: { coverImage: imageUrl } });
   if (campaign.coverImage) storageService.deleteFile(campaign.coverImage);
   return imageUrl;
+};
+
+const uploadImages = async ({ campaignId, userId, userRole, files }) => {
+  const campaign = await getCampaign(campaignId, false);
+  if (campaign.ownerId !== userId && !isAdminRole(userRole)) throw httpError(403, 'Unauthorized');
+  const existing = Array.isArray(campaign.images) ? campaign.images : [];
+  if (existing.length + files.length > CAMPAIGN_LIMITS.MAX_IMAGES) {
+    throw httpError(400, `Maximum ${CAMPAIGN_LIMITS.MAX_IMAGES} gallery images allowed (${existing.length} already uploaded)`);
+  }
+  const uploaded = await Promise.all(files.map((f) => storageService.uploadImage(f, `campaigns/${campaign.id}/gallery`)));
+  const images = [...existing, ...uploaded];
+  await prisma.campaign.update({ where: { id: campaign.id }, data: { images } });
+  return images;
+};
+
+const removeImage = async ({ campaignId, userId, userRole, imageUrl }) => {
+  const campaign = await getCampaign(campaignId, false);
+  if (campaign.ownerId !== userId && !isAdminRole(userRole)) throw httpError(403, 'Unauthorized');
+  const existing = Array.isArray(campaign.images) ? campaign.images : [];
+  if (!existing.includes(imageUrl)) throw httpError(404, 'Image not found on campaign');
+  const images = existing.filter((u) => u !== imageUrl);
+  await prisma.campaign.update({ where: { id: campaign.id }, data: { images } });
+  storageService.deleteFile(imageUrl);
+  return images;
 };
 
 const postUpdate = async ({ campaignId, userId, title, content, imageUrl, videoUrl, file }) => {
@@ -203,4 +227,4 @@ const recordShare = async (campaignId) => {
   await prisma.campaign.updateMany({ where: { OR: [{ id: campaignId }, { slug: campaignId }] }, data: { socialShareCount: { increment: 1 } } });
 };
 
-module.exports = { createCampaign, getCampaign, getPublicCampaign, listCampaigns, updateCampaign, reviewCampaign, deleteCampaign, uploadCoverImage, postUpdate, getUpdates, toggleFlag, recordShare };
+module.exports = { createCampaign, getCampaign, getPublicCampaign, listCampaigns, updateCampaign, reviewCampaign, deleteCampaign, uploadCoverImage, uploadImages, removeImage, postUpdate, getUpdates, toggleFlag, recordShare };
