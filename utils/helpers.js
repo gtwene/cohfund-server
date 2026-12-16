@@ -12,7 +12,7 @@ const calculatePlatformFee = (amount, feePercent = 5) => {
   return { grossAmount: amount, fee: parseFloat(fee.toFixed(2)), netAmount: parseFloat((amount - fee).toFixed(2)) };
 };
 const sanitizeUser = (user) => {
-  const { password, resetToken, verifyToken, otpCode, verifyTokenHash, resetTokenHash, ...safe } = user;
+  const { password, resetToken, verifyToken, otpCode, verifyTokenHash, verifyTokenExpiry, resetTokenHash, resetTokenExpiry, tokenVersion, ...safe } = user;
   return safe;
 };
 const slugify = (str) => str.toLowerCase().trim().replace(/[^\w\s-]/g, '').replace(/[\s_-]+/g, '-').replace(/^-+|-+$/g, '');

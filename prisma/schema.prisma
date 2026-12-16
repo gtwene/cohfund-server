@@ -1,0 +1,302 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  super_admin
+  admin
+  campaign_owner
+  donor
+  guest
+}
+
+enum CampaignStatus {
+  draft
+  pending_review
+  active
+  paused
+  completed
+  cancelled
+  rejected
+  expired
+}
+
+enum DonationStatus {
+  pending
+  processing
+  success
+  failed
+  refunded
+  cancelled
+}
+
+enum WithdrawalStatus {
+  pending
+  under_review
+  approved
+  processing
+  completed
+  rejected
+  failed
+}
+
+enum KycStatus {
+  not_submitted
+  pending
+  approved
+  rejected
+  resubmit
+}
+
+model User {
+  id                      String    @id @default(uuid())
+  email                   String    @unique
+  password                String
+  firstName               String
+  lastName                String
+  fullName                String
+  phone                   String?
+  role                    Role      @default(donor)
+  isActive                Boolean   @default(true)
+  isEmailVerified         Boolean   @default(false)
+  isSuspended             Boolean   @default(false)
+  suspensionReason        String?
+  kycStatus               KycStatus @default(not_submitted)
+  verifyTokenHash         String?   @unique
+  verifyTokenExpiry       DateTime?
+  resetTokenHash          String?   @unique
+  resetTokenExpiry        DateTime?
+  totalDonated            Decimal   @default(0) @db.Decimal(14, 2)
+  donationCount           Int       @default(0)
+  profileImage            String?
+  bio                     String?
+  isAnonymous             Boolean   @default(false)
+  notificationPreferences Json      @default("{\"email\":true,\"push\":true,\"sms\":false}")
+  tokenVersion            Int       @default(0)
+  lastLoginAt             DateTime?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+
+  campaigns     Campaign[]
+  donations     Donation[]
+  withdrawals   Withdrawal[]
+  notifications Notification[]
+  kyc           KycDocument?
+
+  @@index([role])
+}
+
+model Campaign {
+  id                      String         @id @default(uuid())
+  slug                    String         @unique
+  title                   String
+  shortDescription        String         @default("")
+  story                   String
+  goalAmount              Decimal        @db.Decimal(14, 2)
+  raisedAmount            Decimal        @default(0) @db.Decimal(14, 2)
+  donorCount              Int            @default(0)
+  category                String
+  tags                    String[]
+  coverImage              String?
+  images                  String[]
+  videoUrl                String?
+  ownerId                 String
+  ownerName               String         @default("")
+  ownerEmail              String         @default("")
+  beneficiary             String?
+  location                String?
+  deadline                DateTime?
+  status                  CampaignStatus @default(pending_review)
+  isUrgent                Boolean        @default(false)
+  isFeatured              Boolean        @default(false)
+  allowAnonymous          Boolean        @default(true)
+  minimumDonation         Decimal        @default(1) @db.Decimal(14, 2)
+  progressPercent         Int            @default(0)
+  lastDonationAt          DateTime?
+  approvedAt              DateTime?
+  approvedBy              String?
+  rejectedAt              DateTime?
+  rejectionReason         String?
+  withdrawnAmount         Decimal        @default(0) @db.Decimal(14, 2)
+  pendingWithdrawalAmount Decimal        @default(0) @db.Decimal(14, 2)
+  platformFeeCollected    Decimal        @default(0) @db.Decimal(14, 2)
+  milestones              Json           @default("[]")
+  faqs                    Json           @default("[]")
+  budget                  Json           @default("[]")
+  socialShareCount        Int            @default(0)
+  viewCount               Int            @default(0)
+  expiresAt               DateTime?
+  createdAt               DateTime       @default(now())
+  updatedAt               DateTime       @updatedAt
+
+  owner       User             @relation(fields: [ownerId], references: [id])
+  donations   Donation[]
+  withdrawals Withdrawal[]
+  updates     CampaignUpdate[]
+
+  @@index([status, createdAt])
+  @@index([ownerId])
+  @@index([category])
+  @@index([status, expiresAt])
+}
+
+model CampaignUpdate {
+  id         String   @id @default(uuid())
+  campaignId String
+  title      String
+  content    String
+  imageUrl   String?
+  videoUrl   String?
+  postedAt   DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, createdAt])
+}
+
+model Donation {
+  id              String         @id
+  reference       String         @unique
+  campaignId      String
+  campaignTitle   String
+  donorId         String?
+  donorEmail      String
+  donorName       String
+  isAnonymous     Boolean        @default(false)
+  message         String?
+  grossAmount     Decimal        @db.Decimal(14, 2)
+  platformFee     Decimal        @db.Decimal(14, 2)
+  netAmount       Decimal        @db.Decimal(14, 2)
+  currency        String         @default("GHS")
+  status          DonationStatus @default(pending)
+  paymentGateway  String
+  gatewayRef      String?
+  paymentMethod   String?
+  paidAt          DateTime?
+  refundedAt      DateTime?
+  refundReason    String?
+  metadata        Json           @default("{}")
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  campaign Campaign @relation(fields: [campaignId], references: [id])
+  donor    User?    @relation(fields: [donorId], references: [id])
+
+  @@index([campaignId, status, paidAt])
+  @@index([donorId, createdAt])
+  @@index([status, createdAt])
+}
+
+model Withdrawal {
+  id                 String           @id @default(uuid())
+  reference          String           @unique
+  campaignId         String
+  campaignTitle      String
+  requestedBy        String
+  requestedByName    String
+  amount             Decimal          @db.Decimal(14, 2)
+  currency           String           @default("GHS")
+  status             WithdrawalStatus @default(pending)
+  bankDetails        Json?
+  mobileMoneyDetails Json?
+  note               String?
+  reviewedBy         String?
+  reviewedAt         DateTime?
+  rejectionReason    String?
+  transferCode       String?
+  processedAt        DateTime?
+  completedAt        DateTime?
+  paymentGateway     String
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+
+  campaign  Campaign @relation(fields: [campaignId], references: [id])
+  requester User     @relation(fields: [requestedBy], references: [id])
+
+  @@index([campaignId, status])
+  @@index([requestedBy])
+  @@index([transferCode])
+}
+
+model Transaction {
+  id           String   @id @default(uuid())
+  type         String
+  donationId   String?
+  withdrawalId String?
+  campaignId   String
+  userId       String?
+  amount       Decimal  @db.Decimal(14, 2)
+  fee          Decimal? @db.Decimal(14, 2)
+  gross        Decimal? @db.Decimal(14, 2)
+  currency     String   @default("GHS")
+  gateway      String
+  gatewayRef   String?
+  transferCode String?
+  status       String
+  createdAt    DateTime @default(now())
+
+  @@index([campaignId])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  type      String
+  message   String
+  data      Json     @default("{}")
+  isRead    Boolean  @default(false)
+  readAt    DateTime?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  action    String
+  userId    String?
+  ipAddress String?
+  userAgent String?
+  details   Json     @default("{}")
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([userId])
+  @@index([action])
+}
+
+model KycDocument {
+  id              String    @id
+  userId          String    @unique
+  userEmail       String
+  userName        String
+  idType          String
+  idNumber        String // AES-256-GCM encrypted
+  idFrontUrl      String
+  idBackUrl       String?
+  selfieUrl       String
+  status          KycStatus @default(pending)
+  submittedAt     DateTime  @default(now())
+  reviewedAt      DateTime?
+  reviewedBy      String?
+  rejectionReason String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+  updatedBy String?
+}

@@ -21,7 +21,7 @@ class HubtelGateway extends BaseGateway {
       return { status: data?.data?.status === 'Success' ? 'success' : 'failed', amount: data?.data?.amount, currency: 'GHS', reference, paidAt: new Date().toISOString(), channel: 'mobile_money', gatewayRef: reference };
     } catch { throw new Error('Hubtel verification failed'); }
   }
-  verifyWebhook() { return true; }
+  verifyWebhook() { return false; } // fail closed: no Hubtel webhook signature scheme implemented yet
   parseWebhookEvent(payload) { return { type: payload.Status === 'Success' ? 'payment.success' : 'payment.failed', reference: payload.ClientReference, amount: payload.Amount, status: payload.Status, raw: payload }; }
   async getBanks() { return []; }
   async createRecipient() { throw new Error('Hubtel: createRecipient not supported'); }

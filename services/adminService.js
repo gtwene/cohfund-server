@@ -1,118 +1,138 @@
-const { getDb, COLLECTIONS, Timestamp } = require('../config/firebase');
+const { prisma, httpError, num } = require('../config/db');
 const { CAMPAIGN_STATUS, DONATION_STATUS, WITHDRAWAL_STATUS, AUDIT_ACTIONS } = require('../config/constants');
 const { formatCurrency } = require('../utils/helpers');
 const auditService = require('./auditService');
-const logger = require('../utils/logger');
+
+const round2 = (n) => parseFloat(num(n).toFixed(2));
+const toMap = (rows, key) => rows.reduce((acc, r) => { acc[r[key]] = r._count._all; return acc; }, {});
 
 const getDashboardStats = async () => {
-  const db = getDb();
-  const [campaignsSnap, donationsSnap, usersSnap, withdrawalsSnap] = await Promise.all([
-    db.collection(COLLECTIONS.CAMPAIGNS).get(),
-    db.collection(COLLECTIONS.DONATIONS).where('status', '==', DONATION_STATUS.SUCCESS).get(),
-    db.collection(COLLECTIONS.USERS).get(),
-    db.collection(COLLECTIONS.WITHDRAWALS).get(),
+  const [campaignGroups, userGroups, donationAgg, totalCampaigns, totalUsers, verifiedUsers, withdrawn, pendingWithdrawals, pendingKyc, pendingCampaigns, monthlyRows] = await Promise.all([
+    prisma.campaign.groupBy({ by: ['status'], _count: { _all: true } }),
+    prisma.user.groupBy({ by: ['role'], _count: { _all: true } }),
+    prisma.donation.aggregate({ where: { status: DONATION_STATUS.SUCCESS }, _sum: { grossAmount: true, platformFee: true }, _count: { _all: true } }),
+    prisma.campaign.count(),
+    prisma.user.count(),
+    prisma.user.count({ where: { isEmailVerified: true } }),
+    prisma.withdrawal.aggregate({ where: { status: WITHDRAWAL_STATUS.COMPLETED }, _sum: { amount: true } }),
+    prisma.withdrawal.count({ where: { status: { in: [WITHDRAWAL_STATUS.PENDING, WITHDRAWAL_STATUS.UNDER_REVIEW] } } }),
+    prisma.user.count({ where: { kycStatus: 'pending' } }),
+    prisma.campaign.count({ where: { status: CAMPAIGN_STATUS.PENDING_REVIEW } }),
+    prisma.$queryRaw`SELECT to_char(date_trunc('month', "paidAt"), 'YYYY-MM') AS key, count(*)::int AS count, COALESCE(sum("grossAmount"), 0)::float8 AS total
+                     FROM "Donation" WHERE status = 'success' AND "paidAt" > now() - interval '6 months' GROUP BY 1 ORDER BY 1`,
   ]);
-  const campaigns = campaignsSnap.docs.map((d) => d.data());
-  const donations = donationsSnap.docs.map((d) => d.data());
-  const users = usersSnap.docs.map((d) => d.data());
-  const withdrawals = withdrawalsSnap.docs.map((d) => d.data());
-  const totalRaised = donations.reduce((s, d) => s + d.grossAmount, 0);
-  const totalFees = donations.reduce((s, d) => s + d.platformFee, 0);
-  const totalWithdrawn = withdrawals.filter((w) => w.status === WITHDRAWAL_STATUS.COMPLETED).reduce((s, w) => s + w.amount, 0);
-  const campaignsByStatus = campaigns.reduce((acc, c) => { acc[c.status] = (acc[c.status] || 0) + 1; return acc; }, {});
-  const usersByRole = users.reduce((acc, u) => { acc[u.role] = (acc[u.role] || 0) + 1; return acc; }, {});
-  const sixMonthsAgo = Date.now() - 6 * 30 * 24 * 60 * 60 * 1000;
-  const monthlyDonations = donations.filter((d) => d.paidAt?.toMillis?.() > sixMonthsAgo).reduce((acc, d) => {
-    const date = d.paidAt?.toDate?.() || new Date(d.paidAt);
-    const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-    if (!acc[key]) acc[key] = { count: 0, total: 0 };
-    acc[key].count++; acc[key].total += d.grossAmount || 0;
-    return acc;
-  }, {});
+  const campaignsByStatus = toMap(campaignGroups, 'status');
+  const usersByRole = toMap(userGroups, 'role');
+  const monthlyDonations = Object.fromEntries(monthlyRows.map((r) => [r.key, { count: r.count, total: r.total }]));
+  const totalRaised = num(donationAgg._sum.grossAmount);
   return {
     summary: {
-      totalCampaigns: campaigns.length, activeCampaigns: campaignsByStatus[CAMPAIGN_STATUS.ACTIVE] || 0,
-      totalDonations: donations.length, totalRaised: parseFloat(totalRaised.toFixed(2)),
-      totalRaisedFormatted: formatCurrency(totalRaised), platformFees: parseFloat(totalFees.toFixed(2)),
-      totalWithdrawn: parseFloat(totalWithdrawn.toFixed(2)), totalUsers: users.length,
-      verifiedUsers: users.filter((u) => u.isEmailVerified).length,
+      totalCampaigns, activeCampaigns: campaignsByStatus[CAMPAIGN_STATUS.ACTIVE] || 0,
+      totalDonations: donationAgg._count._all, totalRaised: round2(totalRaised),
+      totalRaisedFormatted: formatCurrency(totalRaised), platformFees: round2(donationAgg._sum.platformFee),
+      totalWithdrawn: round2(withdrawn._sum.amount), totalUsers, verifiedUsers,
     },
-    pending: {
-      campaigns: campaigns.filter((c) => c.status === CAMPAIGN_STATUS.PENDING_REVIEW).length,
-      withdrawals: withdrawals.filter((w) => [WITHDRAWAL_STATUS.PENDING, WITHDRAWAL_STATUS.UNDER_REVIEW].includes(w.status)).length,
-      kyc: users.filter((u) => u.kycStatus === 'pending').length,
-    },
+    pending: { campaigns: pendingCampaigns, withdrawals: pendingWithdrawals, kyc: pendingKyc },
     campaignsByStatus, usersByRole, monthlyDonations,
   };
 };
 
 const getOwnerDashboard = async (userId) => {
-  const db = getDb();
-  const [campaignsSnap, withdrawalsSnap] = await Promise.all([
-    db.collection(COLLECTIONS.CAMPAIGNS).where('ownerId', '==', userId).get(),
-    db.collection(COLLECTIONS.WITHDRAWALS).where('requestedBy', '==', userId).get(),
+  const [campaigns, withdrawals] = await Promise.all([
+    prisma.campaign.findMany({ where: { ownerId: userId }, orderBy: { createdAt: 'desc' } }),
+    prisma.withdrawal.findMany({ where: { requestedBy: userId }, select: { amount: true, status: true } }),
   ]);
-  const campaigns = campaignsSnap.docs.map((d) => d.data());
-  const campaignIds = new Set(campaigns.map((c) => c.id));
-  const withdrawals = withdrawalsSnap.docs.map((d) => d.data());
-  const donationsSnap = await db.collection(COLLECTIONS.DONATIONS).where('status', '==', DONATION_STATUS.SUCCESS).get();
-  const donations = donationsSnap.docs.map((d) => d.data()).filter((d) => campaignIds.has(d.campaignId));
-  const totalRaised = campaigns.reduce((s, c) => s + c.raisedAmount, 0);
-  const totalWithdrawn = withdrawals.filter((w) => w.status === WITHDRAWAL_STATUS.COMPLETED).reduce((s, w) => s + w.amount, 0);
-  const pendingWithdrawalAmt = campaigns.reduce((s, c) => s + c.pendingWithdrawalAmount, 0);
+  const ids = campaigns.map((c) => c.id);
+  const donationWhere = { campaignId: { in: ids }, status: DONATION_STATUS.SUCCESS };
+  const [recent, donationCount] = await Promise.all([
+    prisma.donation.findMany({ where: donationWhere, orderBy: { paidAt: 'desc' }, take: 10 }),
+    prisma.donation.count({ where: donationWhere }),
+  ]);
+  const totalRaised = campaigns.reduce((s, c) => s + num(c.raisedAmount), 0);
+  const totalWithdrawn = withdrawals.filter((w) => w.status === WITHDRAWAL_STATUS.COMPLETED).reduce((s, w) => s + num(w.amount), 0);
+  const pendingWithdrawalAmt = campaigns.reduce((s, c) => s + num(c.pendingWithdrawalAmount), 0);
+  const count = (st) => campaigns.filter((c) => c.status === st).length;
   return {
-    campaigns: { total: campaigns.length, active: campaigns.filter((c) => c.status === CAMPAIGN_STATUS.ACTIVE).length, pending: campaigns.filter((c) => c.status === CAMPAIGN_STATUS.PENDING_REVIEW).length, completed: campaigns.filter((c) => c.status === CAMPAIGN_STATUS.COMPLETED).length, list: campaigns },
-    financials: { totalRaised: parseFloat(totalRaised.toFixed(2)), totalWithdrawn: parseFloat(totalWithdrawn.toFixed(2)), availableBalance: parseFloat(Math.max(0, totalRaised - totalWithdrawn - pendingWithdrawalAmt).toFixed(2)), pendingWithdrawals: withdrawals.filter((w) => [WITHDRAWAL_STATUS.PENDING, WITHDRAWAL_STATUS.UNDER_REVIEW].includes(w.status)).length },
-    donations: { total: donations.length, recent: donations.sort((a, b) => (b.paidAt?.toMillis?.() || 0) - (a.paidAt?.toMillis?.() || 0)).slice(0, 10) },
+    campaigns: { total: campaigns.length, active: count(CAMPAIGN_STATUS.ACTIVE), pending: count(CAMPAIGN_STATUS.PENDING_REVIEW), completed: count(CAMPAIGN_STATUS.COMPLETED), list: campaigns },
+    financials: {
+      totalRaised: round2(totalRaised), totalWithdrawn: round2(totalWithdrawn),
+      availableBalance: round2(Math.max(0, totalRaised - num(campaigns.reduce((s, c) => s + num(c.withdrawnAmount), 0)) - pendingWithdrawalAmt)),
+      pendingWithdrawals: withdrawals.filter((w) => [WITHDRAWAL_STATUS.PENDING, WITHDRAWAL_STATUS.UNDER_REVIEW].includes(w.status)).length,
+    },
+    donations: { total: donationCount, recent },
   };
 };
 
+const REPORT_LIMIT = 5000;
 const generateReport = async ({ type, startDate, endDate, adminId }) => {
-  const db = getDb();
-  const start = Timestamp.fromDate(new Date(startDate));
-  const end = Timestamp.fromDate(new Date(endDate));
+  const start = new Date(startDate); const end = new Date(endDate);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw httpError(400, 'Invalid date range');
+  const range = { gte: start, lte: end };
   let data = {};
   if (type === 'donations') {
-    const snap = await db.collection(COLLECTIONS.DONATIONS).where('createdAt', '>=', start).where('createdAt', '<=', end).get();
-    const items = snap.docs.map((d) => d.data());
-    data = { total: items.length, successful: items.filter((d) => d.status === DONATION_STATUS.SUCCESS).length, totalAmount: items.filter((d) => d.status === DONATION_STATUS.SUCCESS).reduce((s, d) => s + d.grossAmount, 0), items };
+    const items = await prisma.donation.findMany({ where: { createdAt: range }, orderBy: { createdAt: 'desc' }, take: REPORT_LIMIT });
+    const ok = items.filter((d) => d.status === DONATION_STATUS.SUCCESS);
+    data = { total: items.length, successful: ok.length, totalAmount: round2(ok.reduce((s, d) => s + num(d.grossAmount), 0)), items };
   } else if (type === 'campaigns') {
-    const snap = await db.collection(COLLECTIONS.CAMPAIGNS).where('createdAt', '>=', start).where('createdAt', '<=', end).get();
-    const items = snap.docs.map((d) => d.data());
-    data = { total: items.length, totalGoal: items.reduce((s, c) => s + c.goalAmount, 0), totalRaised: items.reduce((s, c) => s + c.raisedAmount, 0), items };
+    const items = await prisma.campaign.findMany({ where: { createdAt: range }, orderBy: { createdAt: 'desc' }, take: REPORT_LIMIT });
+    data = { total: items.length, totalGoal: round2(items.reduce((s, c) => s + num(c.goalAmount), 0)), totalRaised: round2(items.reduce((s, c) => s + num(c.raisedAmount), 0)), items };
   } else if (type === 'withdrawals') {
-    const snap = await db.collection(COLLECTIONS.WITHDRAWALS).where('createdAt', '>=', start).where('createdAt', '<=', end).get();
-    const items = snap.docs.map((d) => d.data());
-    data = { total: items.length, completed: items.filter((w) => w.status === WITHDRAWAL_STATUS.COMPLETED).length, totalAmount: items.filter((w) => w.status === WITHDRAWAL_STATUS.COMPLETED).reduce((s, w) => s + w.amount, 0), items };
-  }
+    const items = await prisma.withdrawal.findMany({ where: { createdAt: range }, orderBy: { createdAt: 'desc' }, take: REPORT_LIMIT });
+    const done = items.filter((w) => w.status === WITHDRAWAL_STATUS.COMPLETED);
+    data = { total: items.length, completed: done.length, totalAmount: round2(done.reduce((s, w) => s + num(w.amount), 0)), items };
+  } else throw httpError(400, 'type must be donations, campaigns or withdrawals');
   await auditService.log({ action: AUDIT_ACTIONS.ADMIN_ACTION, userId: adminId, details: { action: 'generate_report', type, startDate, endDate } });
   return data;
 };
 
 const getAuditLogs = async ({ userId, action, page = 1, limit = 50 }) => {
-  const db = getDb();
-  let query = db.collection(COLLECTIONS.AUDIT_LOGS).orderBy('createdAt', 'desc');
-  if (userId) query = query.where('userId', '==', userId);
-  if (action) query = query.where('action', '==', action);
-  const snap = await query.get();
-  const all = snap.docs.map((d) => d.data());
-  const offset = (page - 1) * limit;
-  return { logs: all.slice(offset, offset + parseInt(limit)), total: all.length };
+  const where = {};
+  if (userId) where.userId = String(userId);
+  if (action) where.action = String(action);
+  const take = Math.min(parseInt(limit) || 50, 100);
+  const [logs, total] = await Promise.all([
+    prisma.auditLog.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (Math.max(1, parseInt(page) || 1) - 1) * take, take }),
+    prisma.auditLog.count({ where }),
+  ]);
+  return { logs, total };
 };
 
 const getSettings = async () => {
-  const db = getDb();
-  const doc = await db.collection(COLLECTIONS.SETTINGS).doc('platform').get();
-  return doc.exists ? doc.data() : {};
+  const row = await prisma.setting.findUnique({ where: { key: 'platform' } });
+  return row ? { ...row.value, updatedAt: row.updatedAt, updatedBy: row.updatedBy } : {};
 };
 
+const ALLOWED_SETTINGS = ['platformFeePercent', 'maintenanceMode', 'allowNewCampaigns', 'allowDonations', 'contactEmail', 'supportPhone', 'activeGateway', 'executives'];
 const updateSettings = async ({ adminId, settings }) => {
-  const db = getDb();
-  const allowed = ['platformFeePercent', 'maintenanceMode', 'allowNewCampaigns', 'allowDonations', 'contactEmail', 'supportPhone', 'activeGateway', 'executives'];
-  const filtered = Object.fromEntries(Object.entries(settings).filter(([k]) => allowed.includes(k)));
-  await db.collection(COLLECTIONS.SETTINGS).doc('platform').set({ ...filtered, updatedAt: Timestamp.now(), updatedBy: adminId }, { merge: true });
-  await auditService.log({ action: AUDIT_ACTIONS.SETTINGS_UPDATED, userId: adminId, details: filtered });
+  const filtered = Object.fromEntries(Object.entries(settings).filter(([k]) => ALLOWED_SETTINGS.includes(k)));
+  if (filtered.executives !== undefined && !Array.isArray(filtered.executives)) throw httpError(400, 'executives must be a list');
+  const existing = await prisma.setting.findUnique({ where: { key: 'platform' } });
+  const value = { ...(existing?.value || {}), ...filtered };
+  await prisma.setting.upsert({ where: { key: 'platform' }, create: { key: 'platform', value, updatedBy: adminId }, update: { value, updatedBy: adminId } });
+  await auditService.log({ action: AUDIT_ACTIONS.SETTINGS_UPDATED, userId: adminId, details: { fields: Object.keys(filtered) } });
   return getSettings();
 };
 
-module.exports = { getDashboardStats, getOwnerDashboard, generateReport, getAuditLogs, getSettings, updateSettings };
+// Public stats (landing page)
+const getPublicStats = async () => {
+  const [activeCampaigns, totalCampaigns, totalUsers, donations, campaignAgg] = await Promise.all([
+    prisma.campaign.count({ where: { status: CAMPAIGN_STATUS.ACTIVE } }),
+    prisma.campaign.count({ where: { status: { in: [CAMPAIGN_STATUS.ACTIVE, CAMPAIGN_STATUS.PAUSED, CAMPAIGN_STATUS.COMPLETED, CAMPAIGN_STATUS.EXPIRED] } } }),
+    prisma.user.count(),
+    prisma.donation.aggregate({ where: { status: DONATION_STATUS.SUCCESS }, _sum: { grossAmount: true }, _count: { _all: true } }),
+    prisma.campaign.aggregate({ _sum: { raisedAmount: true, donorCount: true } }),
+  ]);
+  return {
+    activeCampaigns, totalCampaigns, totalUsers, totalDonations: donations._count._all,
+    totalDonors: campaignAgg._sum.donorCount || 0,
+    totalRaised: round2(Math.max(num(campaignAgg._sum.raisedAmount), num(donations._sum.grossAmount))),
+  };
+};
+
+const getPublicExecutives = async () => {
+  const settings = await getSettings();
+  const executives = Array.isArray(settings.executives) ? settings.executives : [];
+  return [...executives].sort((a, b) => (a.order || 0) - (b.order || 0));
+};
+
+module.exports = { getDashboardStats, getOwnerDashboard, generateReport, getAuditLogs, getSettings, updateSettings, getPublicStats, getPublicExecutives };
