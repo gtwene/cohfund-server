@@ -1,7 +1,7 @@
 {
   "name": "cohfund-server",
   "version": "1.0.0",
-  "description": "College of Humanities Fundraising Committee \u2014 Backend API",
+  "description": "College of Humanities Fundraising Committee — Backend API",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -17,9 +17,9 @@
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
-    "axios": "^1.7.2",
+    "axios": "^1.22.0",
     "bcryptjs": "^2.4.3",
-    "compression": "^1.7.4",
+    "compression": "^1.8.2",
     "cors": "^2.8.5",
     "date-fns": "^3.6.0",
     "dotenv": "^16.4.5",
@@ -32,11 +32,11 @@
     "joi": "^17.13.1",
     "jsonwebtoken": "^9.0.2",
     "morgan": "^1.10.0",
-    "multer": "^1.4.5-lts.1",
+    "multer": "^2.5.0",
     "node-cron": "^3.0.3",
-    "nodemailer": "^6.9.13",
+    "nodemailer": "^10.6.7",
     "prisma": "^6.19.3",
-    "sharp": "^0.33.4",
+    "sharp": "^0.35.6",
     "slugify": "^1.6.6",
     "uuid": "^10.0.0",
     "winston": "^3.13.0"
