@@ -2,6 +2,10 @@ require('dotenv').config();
 const http = require('http');
 const app = require('./app');
 const logger = require('./utils/logger');
+const { prisma } = require('./config/db');
+const { validateEnv } = require('./config/env');
+
+validateEnv();
 
 const PORT = parseInt(process.env.PORT) || 5000;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -13,7 +17,7 @@ const shutdown = (signal) => {
   server.close((err) => {
     if (err) { logger.error('Error during shutdown:', err); process.exit(1); }
     logger.info('HTTP server closed.');
-    process.exit(0);
+    prisma.$disconnect().finally(() => process.exit(0));
   });
   setTimeout(() => { logger.error('Forced shutdown after timeout'); process.exit(1); }, 10000);
 };
@@ -23,9 +27,19 @@ process.on('unhandledRejection', (reason) => { logger.error('Unhandled Rejection
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
-require('./jobs');
+const start = async () => {
+  await prisma.$connect();
+  logger.info('✅ PostgreSQL connected');
+  try { // restore the gateway an admin selected before the last restart
+    const row = await prisma.setting.findUnique({ where: { key: 'platform' } });
+    const g = row?.value?.activeGateway;
+    if (g && require('./payment-gateways').GatewayFactory.listAvailable().includes(g)) process.env.ACTIVE_PAYMENT_GATEWAY = g;
+  } catch (err) { logger.warn('Could not load gateway setting:', err.message); }
+  require('./jobs');
+  listen();
+};
 
-server.listen(PORT, HOST, () => {
+const listen = () => server.listen(PORT, HOST, () => {
   logger.info(`
 ╔══════════════════════════════════════════════════╗
 ║   College of Humanities Fundraising Committee    ║
@@ -37,5 +51,7 @@ server.listen(PORT, HOST, () => {
 ╚══════════════════════════════════════════════════╝
   `);
 });
+
+start().catch((err) => { logger.error('Startup failed:', err.message); process.exit(1); });
 
 module.exports = server;

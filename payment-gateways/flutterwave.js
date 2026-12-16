@@ -27,7 +27,12 @@ class FlutterwaveGateway extends BaseGateway {
       return { status: tx.status === 'successful' ? 'success' : 'failed', amount: tx.amount, currency: tx.currency, reference: tx.tx_ref, paidAt: tx.created_at, metadata: tx.meta, channel: tx.payment_type, gatewayRef: tx.id, customerEmail: tx.customer?.email };
     } catch (err) { throw new Error('Flutterwave verification failed'); }
   }
-  verifyWebhook(payload, signature) { return signature === process.env.FLUTTERWAVE_WEBHOOK_SECRET; }
+  verifyWebhook(payload, signature) {
+    const secret = process.env.FLUTTERWAVE_WEBHOOK_SECRET;
+    if (!secret || typeof signature !== 'string') return false;
+    const a = Buffer.from(signature); const b = Buffer.from(secret);
+    return a.length === b.length && require('crypto').timingSafeEqual(a, b);
+  }
   parseWebhookEvent(payload) { return { type: payload.event === 'charge.completed' ? 'payment.success' : payload.event, reference: payload.data?.tx_ref, amount: payload.data?.amount, status: payload.data?.status, raw: payload }; }
   async getBanks() { try { const { data } = await this.client.get('/banks/GH'); return data.data.map((b) => ({ name: b.name, code: b.code })); } catch { throw new Error('Failed to fetch banks'); } }
   async createRecipient({ name, accountNumber, bankCode }) { try { const { data } = await this.client.post('/transfers', { account_bank: bankCode, account_number: accountNumber, beneficiary_name: name, currency: 'GHS' }); return { recipientCode: data.data?.id }; } catch { throw new Error('Flutterwave createRecipient failed'); } }

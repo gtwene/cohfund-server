@@ -1,174 +1,206 @@
 const { v4: uuidv4 } = require('uuid');
-const { getDb, COLLECTIONS, FieldValue, Timestamp } = require('../config/firebase');
+const { prisma, httpError, isUniqueViolation } = require('../config/db');
 const { CAMPAIGN_STATUS, ROLES, AUDIT_ACTIONS, NOTIFICATION_TYPES } = require('../config/constants');
-const { slugify, generateRef } = require('../utils/helpers');
+const { slugify } = require('../utils/helpers');
+const logger = require('../utils/logger');
 const storageService = require('./storageService');
 const notificationService = require('./notificationService');
 const auditService = require('./auditService');
 
+const isAdminRole = (role) => [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(role);
+// Statuses anyone may see. Drafts / pending / rejected / cancelled are visible only to the owner and admins.
+const PUBLIC_STATUSES = [CAMPAIGN_STATUS.ACTIVE, CAMPAIGN_STATUS.PAUSED, CAMPAIGN_STATUS.COMPLETED, CAMPAIGN_STATUS.EXPIRED];
+const SORTABLE = ['createdAt', 'raisedAmount', 'goalAmount', 'deadline', 'progressPercent', 'donorCount', 'title', 'viewCount'];
+const bool = (v) => v === true || v === 'true';
+
+const dateOrNull = (v) => {
+  if (!v) return null;
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) throw httpError(400, 'Invalid date');
+  return d;
+};
+const jsonArray = (v, name) => {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) throw httpError(400, `${name} must be a list`);
+  return v;
+};
+const stringArray = (v) => (Array.isArray(v) ? v.map((t) => String(t).trim().slice(0, 50)).filter(Boolean).slice(0, 10) : []);
+
+const forViewer = (campaign, viewer) => {
+  if (viewer && (isAdminRole(viewer.role) || viewer.id === campaign.ownerId)) return campaign;
+  const { ownerEmail, ...pub } = campaign;
+  return pub;
+};
+
 const createCampaign = async ({ userId, userRole, data }) => {
-  const db = getDb();
-  const campaignId = uuidv4();
-  const now = Timestamp.now();
-  const baseSlug = slugify(data.title);
-  const existing = await db.collection(COLLECTIONS.CAMPAIGNS).where('slug', '==', baseSlug).get();
-  const slug = existing.empty ? baseSlug : `${baseSlug}-${campaignId.slice(0, 6)}`;
-  const campaign = {
-    id: campaignId, slug, title: data.title.trim(), shortDescription: data.shortDescription?.trim() || '',
-    story: data.story.trim(), goalAmount: parseFloat(data.goalAmount), raisedAmount: 0, donorCount: 0,
-    category: data.category, tags: data.tags || [], coverImage: null, images: [], videoUrl: data.videoUrl || null,
-    ownerId: userId, ownerName: data.ownerName || '', ownerEmail: data.ownerEmail || '',
-    beneficiary: data.beneficiary || null, location: data.location || null,
-    deadline: data.deadline ? Timestamp.fromDate(new Date(data.deadline)) : null,
-    status: [ROLES.SUPER_ADMIN, ROLES.ADMIN].includes(userRole) ? CAMPAIGN_STATUS.ACTIVE : CAMPAIGN_STATUS.PENDING_REVIEW,
-    isUrgent: data.isUrgent || false, isFeatured: false, allowAnonymous: data.allowAnonymous !== false,
-    minimumDonation: parseFloat(data.minimumDonation) || 1, progressPercent: 0, lastDonationAt: null,
-    approvedAt: null, approvedBy: null, rejectedAt: null, rejectionReason: null,
-    withdrawnAmount: 0, pendingWithdrawalAmount: 0, platformFeeCollected: 0,
-    milestones: data.milestones || [], faqs: data.faqs || [], budget: data.budget || [], socialShareCount: 0, viewCount: 0,
-    createdAt: now, updatedAt: now, expiresAt: data.deadline ? Timestamp.fromDate(new Date(data.deadline)) : null,
-  };
-  await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).set(campaign);
-  await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_CREATED, userId, details: { campaignId, title: data.title } });
+  const baseSlug = slugify(data.title) || 'campaign';
+  const status = isAdminRole(userRole) ? CAMPAIGN_STATUS.ACTIVE : CAMPAIGN_STATUS.PENDING_REVIEW;
+  const deadline = dateOrNull(data.deadline);
+  let campaign;
+  for (let attempt = 0; attempt < 3 && !campaign; attempt++) {
+    const slug = attempt === 0 ? baseSlug : `${baseSlug}-${uuidv4().slice(0, 6)}`;
+    try {
+      campaign = await prisma.campaign.create({
+        data: {
+          slug, title: data.title.trim(), shortDescription: data.shortDescription?.trim() || '',
+          story: data.story.trim(), goalAmount: parseFloat(data.goalAmount),
+          category: data.category, tags: stringArray(data.tags), videoUrl: data.videoUrl || null,
+          ownerId: userId, ownerName: data.ownerName || '', ownerEmail: data.ownerEmail || '',
+          beneficiary: data.beneficiary || null, location: data.location || null,
+          deadline, expiresAt: deadline, status,
+          isUrgent: bool(data.isUrgent), allowAnonymous: data.allowAnonymous !== false,
+          minimumDonation: parseFloat(data.minimumDonation) || 1,
+          milestones: jsonArray(data.milestones, 'milestones'), faqs: jsonArray(data.faqs, 'faqs'), budget: jsonArray(data.budget, 'budget'),
+          ...(status === CAMPAIGN_STATUS.ACTIVE ? { approvedAt: new Date(), approvedBy: userId } : {}),
+        },
+      });
+    } catch (err) { if (!isUniqueViolation(err)) throw err; }
+  }
+  if (!campaign) throw httpError(409, 'Could not generate a unique campaign URL. Try a different title.');
+  await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_CREATED, userId, details: { campaignId: campaign.id, title: data.title } });
   if (campaign.status === CAMPAIGN_STATUS.PENDING_REVIEW) {
-    await notificationService.notifyAdmins({ type: 'campaign_pending', message: `New campaign pending review: "${data.title}"`, data: { campaignId } });
+    await notificationService.notifyAdmins({ type: 'campaign_pending', message: `New campaign pending review: "${data.title}"`, data: { campaignId: campaign.id } });
   }
   return campaign;
 };
 
+// Internal lookup: no visibility rules (callers perform their own authorisation).
 const getCampaign = async (idOrSlug, incrementView = true) => {
-  const db = getDb();
-  const byId = await db.collection(COLLECTIONS.CAMPAIGNS).doc(idOrSlug).get();
-  let campaignDoc = byId.exists ? byId : null;
-  if (!campaignDoc) {
-    const bySlug = await db.collection(COLLECTIONS.CAMPAIGNS).where('slug', '==', idOrSlug).limit(1).get();
-    if (bySlug.empty) throw Object.assign(new Error('Campaign not found'), { code: 404 });
-    campaignDoc = bySlug.docs[0];
-  }
-  if (incrementView) campaignDoc.ref.update({ viewCount: FieldValue.increment(1) }).catch(() => {});
-  return campaignDoc.data();
+  const campaign = await prisma.campaign.findFirst({ where: { OR: [{ id: String(idOrSlug) }, { slug: String(idOrSlug) }] } });
+  if (!campaign) throw httpError(404, 'Campaign not found');
+  if (incrementView) prisma.campaign.update({ where: { id: campaign.id }, data: { viewCount: { increment: 1 } } }).catch(() => {});
+  return campaign;
 };
 
-const listCampaigns = async ({ status, category, isUrgent, isFeatured, ownerId, search, page = 1, limit = 20, sortBy = 'createdAt', sortDir = 'desc' }) => {
-  const db = getDb();
-  let query = db.collection(COLLECTIONS.CAMPAIGNS);
-  if (status) query = query.where('status', '==', status);
-  if (category) query = query.where('category', '==', category);
-  if (isUrgent !== undefined && isUrgent !== '') query = query.where('isUrgent', '==', isUrgent === 'true' || isUrgent === true);
-  if (isFeatured !== undefined && isFeatured !== '') query = query.where('isFeatured', '==', isFeatured === 'true' || isFeatured === true);
-  if (ownerId) query = query.where('ownerId', '==', ownerId);
-  query = query.orderBy(sortBy, sortDir);
-  const snap = await query.get();
-  let campaigns = snap.docs.map((d) => d.data());
-  if (search) { const s = search.toLowerCase(); campaigns = campaigns.filter((c) => c.title.toLowerCase().includes(s) || c.shortDescription?.toLowerCase().includes(s)); }
-  const total = campaigns.length;
-  const offset = (page - 1) * limit;
-  return { campaigns: campaigns.slice(offset, offset + parseInt(limit)), total };
+// Public lookup: hides non-public campaigns (404, so their existence isn't revealed) and the owner's email.
+const getPublicCampaign = async (idOrSlug, viewer) => {
+  const campaign = await getCampaign(idOrSlug, false);
+  const canSee = PUBLIC_STATUSES.includes(campaign.status) || (viewer && (isAdminRole(viewer.role) || viewer.id === campaign.ownerId));
+  if (!canSee) throw httpError(404, 'Campaign not found');
+  prisma.campaign.update({ where: { id: campaign.id }, data: { viewCount: { increment: 1 } } }).catch(() => {});
+  return forViewer(campaign, viewer);
+};
+
+const listCampaigns = async ({ status, category, isUrgent, isFeatured, ownerId, search, page = 1, limit = 20, sortBy = 'createdAt', sortDir = 'desc', viewer = null }) => {
+  const admin = viewer && isAdminRole(viewer.role);
+  const own = viewer && ownerId && ownerId === viewer.id;
+  const where = {};
+  if (admin || own) { if (status) where.status = status; }
+  else where.status = status && PUBLIC_STATUSES.includes(status) ? status : { in: PUBLIC_STATUSES };
+  if (category) where.category = String(category);
+  if (isUrgent !== undefined && isUrgent !== '') where.isUrgent = bool(isUrgent);
+  if (isFeatured !== undefined && isFeatured !== '') where.isFeatured = bool(isFeatured);
+  if (ownerId) where.ownerId = String(ownerId);
+  if (search) {
+    const s = String(search).slice(0, 100);
+    where.OR = [{ title: { contains: s, mode: 'insensitive' } }, { shortDescription: { contains: s, mode: 'insensitive' } }];
+  }
+  const take = Math.min(parseInt(limit) || 20, 100);
+  const field = SORTABLE.includes(sortBy) ? sortBy : 'createdAt';
+  const [campaigns, total] = await Promise.all([
+    prisma.campaign.findMany({ where, orderBy: { [field]: sortDir === 'asc' ? 'asc' : 'desc' }, skip: (Math.max(1, parseInt(page)) - 1) * take, take }),
+    prisma.campaign.count({ where }),
+  ]);
+  return { campaigns: campaigns.map((c) => forViewer(c, viewer)), total };
 };
 
 const updateCampaign = async ({ campaignId, userId, userRole, updates }) => {
-  const db = getDb();
   const campaign = await getCampaign(campaignId, false);
-  const isAdmin = [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(userRole);
+  const isAdmin = isAdminRole(userRole);
   const isOwner = campaign.ownerId === userId;
-  if (!isOwner && !isAdmin) throw Object.assign(new Error('Unauthorized'), { code: 403 });
+  if (!isOwner && !isAdmin) throw httpError(403, 'Unauthorized');
   const ownerFields = ['title', 'shortDescription', 'story', 'videoUrl', 'milestones', 'faqs', 'tags', 'budget'];
   const adminFields = [...ownerFields, 'isUrgent', 'isFeatured', 'status', 'deadline', 'goalAmount'];
   const allowed = isAdmin ? adminFields : ownerFields;
   const filtered = Object.fromEntries(Object.entries(updates).filter(([k]) => allowed.includes(k)));
 
-  // Allow owners to pause/reactivate their own campaigns
+  // Owners may only pause / reactivate their own live campaigns
   if (isOwner && !isAdmin && updates.status) {
-    const pauseAllowed = [CAMPAIGN_STATUS.PAUSED, CAMPAIGN_STATUS.ACTIVE];
-    const pauseFrom = [CAMPAIGN_STATUS.ACTIVE, CAMPAIGN_STATUS.PAUSED];
-    if (pauseAllowed.includes(updates.status) && pauseFrom.includes(campaign.status)) {
-      filtered.status = updates.status;
-    }
+    const ok = [CAMPAIGN_STATUS.PAUSED, CAMPAIGN_STATUS.ACTIVE];
+    if (ok.includes(updates.status) && ok.includes(campaign.status)) filtered.status = updates.status;
   }
+  if (!Object.keys(filtered).length) throw httpError(400, 'No valid fields to update');
 
-  if (!Object.keys(filtered).length) throw Object.assign(new Error('No valid fields to update'), { code: 400 });
-  if (filtered.title && filtered.title !== campaign.title) filtered.slug = slugify(filtered.title);
-  if (filtered.goalAmount) filtered.goalAmount = parseFloat(filtered.goalAmount);
-  filtered.updatedAt = Timestamp.now();
-  await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).update(filtered);
-  await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_UPDATED, userId, details: { campaignId } });
-  return { ...campaign, ...filtered };
+  if (filtered.status && !Object.values(CAMPAIGN_STATUS).includes(filtered.status)) throw httpError(400, 'Invalid status');
+  if (filtered.title !== undefined) { filtered.title = String(filtered.title).trim(); if (!filtered.title) throw httpError(400, 'Title required'); }
+  if (filtered.title && filtered.title !== campaign.title) filtered.slug = `${slugify(filtered.title) || 'campaign'}-${campaign.id.slice(0, 6)}`;
+  if (filtered.goalAmount !== undefined) { filtered.goalAmount = parseFloat(filtered.goalAmount); if (!(filtered.goalAmount > 0)) throw httpError(400, 'Invalid goal amount'); }
+  if (filtered.deadline !== undefined) { filtered.deadline = dateOrNull(filtered.deadline); filtered.expiresAt = filtered.deadline; }
+  if (filtered.tags !== undefined) filtered.tags = stringArray(filtered.tags);
+  for (const k of ['milestones', 'faqs', 'budget']) if (filtered[k] !== undefined) filtered[k] = jsonArray(filtered[k], k);
+  for (const k of ['isUrgent', 'isFeatured']) if (filtered[k] !== undefined) filtered[k] = bool(filtered[k]);
+
+  const updated = await prisma.campaign.update({ where: { id: campaign.id }, data: filtered });
+  await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_UPDATED, userId, details: { campaignId: campaign.id, fields: Object.keys(filtered) } });
+  return updated;
 };
 
 const reviewCampaign = async ({ campaignId, adminId, action, rejectionReason }) => {
-  const db = getDb();
   const campaign = await getCampaign(campaignId, false);
-  if (campaign.status !== CAMPAIGN_STATUS.PENDING_REVIEW) throw Object.assign(new Error('Campaign is not pending review'), { code: 400 });
-  const now = Timestamp.now();
-  const updates = action === 'approve'
-    ? { status: CAMPAIGN_STATUS.ACTIVE, approvedAt: now, approvedBy: adminId }
-    : { status: CAMPAIGN_STATUS.REJECTED, rejectedAt: now, rejectionReason: rejectionReason || 'Not specified' };
-  updates.updatedAt = now;
-  await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).update(updates);
+  const data = action === 'approve'
+    ? { status: CAMPAIGN_STATUS.ACTIVE, approvedAt: new Date(), approvedBy: adminId }
+    : { status: CAMPAIGN_STATUS.REJECTED, rejectedAt: new Date(), rejectionReason: rejectionReason || 'Not specified' };
+  // Only transition from pending_review (atomic: two admins can't both review)
+  const res = await prisma.campaign.updateMany({ where: { id: campaign.id, status: CAMPAIGN_STATUS.PENDING_REVIEW }, data });
+  if (res.count === 0) throw httpError(400, 'Campaign is not pending review');
   const notifType = action === 'approve' ? NOTIFICATION_TYPES.CAMPAIGN_APPROVED : NOTIFICATION_TYPES.CAMPAIGN_REJECTED;
-  await notificationService.notifyUser({ userId: campaign.ownerId, type: notifType, message: action === 'approve' ? `Your campaign "${campaign.title}" has been approved and is now live!` : `Your campaign "${campaign.title}" was not approved. Reason: ${rejectionReason}`, data: { campaignId } });
-  await auditService.log({ action: action === 'approve' ? AUDIT_ACTIONS.CAMPAIGN_APPROVED : AUDIT_ACTIONS.CAMPAIGN_REJECTED, userId: adminId, details: { campaignId } });
-  return { ...campaign, ...updates };
+  await notificationService.notifyUser({ userId: campaign.ownerId, type: notifType, message: action === 'approve' ? `Your campaign "${campaign.title}" has been approved and is now live!` : `Your campaign "${campaign.title}" was not approved. Reason: ${rejectionReason}`, data: { campaignId: campaign.id } });
+  await auditService.log({ action: action === 'approve' ? AUDIT_ACTIONS.CAMPAIGN_APPROVED : AUDIT_ACTIONS.CAMPAIGN_REJECTED, userId: adminId, details: { campaignId: campaign.id } });
+  return { ...campaign, ...data };
 };
 
 const deleteCampaign = async ({ campaignId, userId, userRole }) => {
-  const db = getDb();
   const campaign = await getCampaign(campaignId, false);
-  const isAdmin = [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(userRole);
   const isOwner = campaign.ownerId === userId;
-  if (!isOwner && !isAdmin) throw Object.assign(new Error('Unauthorized'), { code: 403 });
-  if (campaign.raisedAmount > 0) throw Object.assign(new Error('Cannot delete a campaign with donations'), { code: 400 });
-  await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).update({ status: CAMPAIGN_STATUS.CANCELLED, updatedAt: Timestamp.now() });
-  await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_DELETED, userId, details: { campaignId } });
+  if (!isOwner && !isAdminRole(userRole)) throw httpError(403, 'Unauthorized');
+  if (Number(campaign.raisedAmount) > 0) throw httpError(400, 'Cannot delete a campaign with donations');
+  await prisma.campaign.update({ where: { id: campaign.id }, data: { status: CAMPAIGN_STATUS.CANCELLED } });
+  await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_DELETED, userId, details: { campaignId: campaign.id } });
   return true;
 };
 
 const uploadCoverImage = async ({ campaignId, userId, file }) => {
-  const db = getDb();
   const campaign = await getCampaign(campaignId, false);
-  if (campaign.ownerId !== userId) throw Object.assign(new Error('Unauthorized'), { code: 403 });
-  const imageUrl = await storageService.uploadImage(file, `campaigns/${campaignId}/cover`);
-  await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).update({ coverImage: imageUrl, updatedAt: Timestamp.now() });
+  if (campaign.ownerId !== userId) throw httpError(403, 'Unauthorized');
+  const imageUrl = await storageService.uploadImage(file, `campaigns/${campaign.id}/cover`);
+  await prisma.campaign.update({ where: { id: campaign.id }, data: { coverImage: imageUrl } });
+  if (campaign.coverImage) storageService.deleteFile(campaign.coverImage);
   return imageUrl;
 };
 
 const postUpdate = async ({ campaignId, userId, title, content, imageUrl, videoUrl, file }) => {
-  const db = getDb();
   const campaign = await getCampaign(campaignId, false);
-  if (campaign.ownerId !== userId) throw Object.assign(new Error('Unauthorized'), { code: 403 });
+  if (campaign.ownerId !== userId) throw httpError(403, 'Unauthorized');
+  if (!title?.trim() || !content?.trim()) throw httpError(400, 'Title and content are required');
 
-  let uploadedImageUrl = imageUrl || null;
+  let uploadedImageUrl = /^https?:\/\//i.test(imageUrl || '') ? imageUrl : null;
   if (file) {
-    try {
-      uploadedImageUrl = await storageService.uploadImage(file, `campaigns/${campaignId}/updates`);
-    } catch (err) {
-      logger.warn('Update image upload failed:', err.message);
-    }
+    try { uploadedImageUrl = await storageService.uploadImage(file, `campaigns/${campaign.id}/updates`); }
+    catch (err) { logger.warn('Update image upload failed:', err.message); }
   }
-
-  const updateId = uuidv4();
-  const update = { id: updateId, campaignId, title: title.trim(), content: content.trim(), imageUrl: uploadedImageUrl, videoUrl: videoUrl?.trim() || null, postedAt: Timestamp.now(), createdAt: Timestamp.now() };
-  await db.collection(COLLECTIONS.CAMPAIGN_UPDATES).doc(updateId).set(update);
-  await notificationService.notifyDonors({ campaignId, type: NOTIFICATION_TYPES.UPDATE_POSTED, message: `"${campaign.title}" posted a new update: ${title}`, data: { campaignId, updateId } });
+  const safeVideo = /^https?:\/\//i.test(videoUrl || '') ? videoUrl.trim() : null;
+  const update = await prisma.campaignUpdate.create({
+    data: { campaignId: campaign.id, title: title.trim().slice(0, 200), content: content.trim().slice(0, 10000), imageUrl: uploadedImageUrl, videoUrl: safeVideo },
+  });
+  await notificationService.notifyDonors({ campaignId: campaign.id, type: NOTIFICATION_TYPES.UPDATE_POSTED, message: `"${campaign.title}" posted a new update: ${title}`, data: { campaignId: campaign.id, updateId: update.id } });
   return update;
 };
 
 const getUpdates = async (campaignId) => {
-  const db = getDb();
-  const snap = await db.collection(COLLECTIONS.CAMPAIGN_UPDATES).where('campaignId', '==', campaignId).orderBy('createdAt', 'desc').get();
-  return snap.docs.map((d) => d.data());
+  const campaign = await getCampaign(campaignId, false);
+  return prisma.campaignUpdate.findMany({ where: { campaignId: campaign.id }, orderBy: { createdAt: 'desc' } });
 };
 
+const FLAGS = ['isUrgent', 'isFeatured'];
 const toggleFlag = async ({ campaignId, adminId, field, value }) => {
-  const db = getDb();
-  await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).update({ [field]: value, updatedAt: Timestamp.now() });
-  await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_UPDATED, userId: adminId, details: { campaignId, field, value } });
+  if (!FLAGS.includes(field)) throw httpError(400, `field must be one of: ${FLAGS.join(', ')}`);
+  await prisma.campaign.update({ where: { id: campaignId }, data: { [field]: bool(value) } }).catch(() => { throw httpError(404, 'Campaign not found'); });
+  await auditService.log({ action: AUDIT_ACTIONS.CAMPAIGN_UPDATED, userId: adminId, details: { campaignId, field, value: bool(value) } });
   return true;
 };
 
 const recordShare = async (campaignId) => {
-  const db = getDb();
-  await db.collection(COLLECTIONS.CAMPAIGNS).doc(campaignId).update({ socialShareCount: FieldValue.increment(1) }).catch(() => {});
+  await prisma.campaign.updateMany({ where: { OR: [{ id: campaignId }, { slug: campaignId }] }, data: { socialShareCount: { increment: 1 } } });
 };
 
-module.exports = { createCampaign, getCampaign, listCampaigns, updateCampaign, reviewCampaign, deleteCampaign, uploadCoverImage, postUpdate, getUpdates, toggleFlag, recordShare };
+module.exports = { createCampaign, getCampaign, getPublicCampaign, listCampaigns, updateCampaign, reviewCampaign, deleteCampaign, uploadCoverImage, postUpdate, getUpdates, toggleFlag, recordShare };

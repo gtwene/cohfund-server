@@ -59,7 +59,8 @@ class PaystackGateway extends BaseGateway {
   verifyWebhook(rawBody, signature) {
     try {
       const hash = crypto.createHmac('sha512', process.env.PAYSTACK_SECRET_KEY).update(rawBody).digest('hex');
-      return hash === signature;
+      const a = Buffer.from(hash); const b = Buffer.from(String(signature || ''));
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
     } catch { return false; }
   }
   async resolveAccount({ accountNumber, bankCode }) {

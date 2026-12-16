@@ -1,5 +1,5 @@
 const router = require('express').Router();
-const { authController, campaignController, donationController, userController, withdrawalController, adminController, webhookController } = require('../controllers');
+const { publicController, authController, campaignController, donationController, userController, withdrawalController, adminController, webhookController } = require('../controllers');
 const { authenticate, optionalAuth, requireAdmin, requireSuperAdmin, requireOwnerOrAdmin, requireEmailVerified } = require('../middleware/auth');
 const { authLimiter, donationLimiter, webhookLimiter, upload, validate, captureRawBody } = require('../middleware');
 const Joi = require('joi');
@@ -90,58 +90,9 @@ router.use('/withdrawals', wdrs);
 
 
 
-// ── Public Stats Route (no auth needed) ──
-router.get('/stats', async (req, res) => {
-  try {
-    const { getDb, COLLECTIONS } = require('../config/firebase');
-    const { sendSuccess } = require('../utils/response');
-    const db = getDb();
-
-    const [allCampaignsSnap, usersSnap, donationsSnap] = await Promise.all([
-      db.collection(COLLECTIONS.CAMPAIGNS).get(),
-      db.collection(COLLECTIONS.USERS).get(),
-      db.collection(COLLECTIONS.DONATIONS).where('status', '==', 'success').get(),
-    ]);
-
-    const allCampaigns = allCampaignsSnap.docs.map(d => d.data());
-    const activeCampaigns = allCampaigns.filter(c => c.status === 'active').length;
-
-    // Sum raisedAmount from campaigns (more reliable than summing donations)
-    const totalRaisedFromCampaigns = allCampaigns.reduce((s, c) => s + (Number(c.raisedAmount) || 0), 0);
-    // Also sum from successful donations as backup
-    const totalRaisedFromDonations = donationsSnap.docs.reduce((s, d) => s + (Number(d.data().grossAmount) || 0), 0);
-    // Use whichever is larger (campaigns is more up to date)
-    const totalRaised = Math.max(totalRaisedFromCampaigns, totalRaisedFromDonations);
-
-    const totalDonorCount = allCampaigns.reduce((s, c) => s + (Number(c.donorCount) || 0), 0);
-
-    return sendSuccess(res, {
-      activeCampaigns,
-      totalCampaigns: allCampaigns.length,
-      totalUsers: usersSnap.size,
-      totalDonations: donationsSnap.size,
-      totalDonors: totalDonorCount,
-      totalRaised: parseFloat(totalRaised.toFixed(2)),
-    });
-  } catch (err) {
-    return res.json({ success: true, data: { activeCampaigns: 0, totalCampaigns: 0, totalUsers: 0, totalDonations: 0, totalDonors: 0, totalRaised: 0 } });
-  }
-});
-
-// ── Public Executives Route (no auth needed) ──
-router.get('/executives', async (req, res) => {
-  try {
-    const { getDb, COLLECTIONS } = require('../config/firebase');
-    const { sendSuccess } = require('../utils/response');
-    const db = getDb();
-    const doc = await db.collection(COLLECTIONS.SETTINGS).doc('platform').get();
-    const executives = doc.exists ? (doc.data()?.executives || []) : [];
-    const sorted = [...executives].sort((a, b) => (a.order || 0) - (b.order || 0));
-    return sendSuccess(res, { executives: sorted });
-  } catch (err) {
-    return res.json({ success: true, data: { executives: [] } });
-  }
-});
+// ── Public routes (no auth) ──
+router.get('/stats', publicController.stats);
+router.get('/executives', publicController.executives);
 
 // ADMIN
 const admin = require('express').Router();
@@ -151,6 +102,8 @@ admin.get('/users', adminController.listUsers);
 admin.patch('/users/:userId/status', adminController.setUserStatus);
 admin.patch('/users/:userId/role', requireSuperAdmin, adminController.updateUserRole);
 admin.patch('/users/:userId/kyc', adminController.reviewKyc);
+admin.get('/users/:userId/kyc', adminController.getKyc);
+admin.get('/users/:userId/kyc/:which', adminController.getKycFile);
 admin.get('/campaigns', campaignController.list);
 admin.get('/donations', donationController.list);
 admin.get('/withdrawals', withdrawalController.list);
@@ -164,8 +117,8 @@ router.use('/admin', admin);
 
 // WEBHOOKS
 const hooks = require('express').Router();
-hooks.post('/paystack', webhookLimiter, captureRawBody, webhookController.handlePaystack);
-hooks.post('/flutterwave', webhookLimiter, captureRawBody, webhookController.handleFlutterwave);
+hooks.post('/paystack', webhookLimiter, webhookController.handlePaystack);
+hooks.post('/flutterwave', webhookLimiter, webhookController.handleFlutterwave);
 router.use('/webhooks', hooks);
 
 // HEALTH
